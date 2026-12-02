@@ -39,6 +39,17 @@ const AR_CONFIG = {
     notes:    ['Notes'],
     upload:   ['Submit Your Audition'],
     link:     ['Submitting with a link'],
+    // Shown in the sidebar's "About them" box (any that are missing are just left out).
+    roles:      ['What role(s) are you auditioning for', 'What roles are you auditioning for'],
+    message:    ['Let us know', 'Tell us a little about yourself', 'Tell us about yourself'],
+    experience: ['Experience Level'],
+    worked:     ['If you have previous experience'],
+    tagalog:    ['In the case of a Tagalog Dub'],
+    setup:      ['Equipment & Recording Setup'],
+    country:    ['Country & Timezone', 'Country'],
+    live:       ['Are you available for live directed sessions'],
+    reel:       ['Have your own personal Demo reel'],
+    instagram:  ['Instagram Handle'],
   },
 
   // Shortcut commands. A score gets its row colour from colorBands below.
@@ -605,8 +616,24 @@ function ar_rowInfo_(sheet, cols, row) {
     listened: get(cols.listened),
     rating: get(cols.rating),
     notes: get(cols.notes),
+    roles: get(cols.roles),
     media: ar_media_(get(cols.upload), get(cols.link)),
+    about: {
+      message: ar_clip_(get(cols.message), 1500),
+      experience: get(cols.experience),
+      worked: ar_clip_(get(cols.worked), 400),
+      tagalog: get(cols.tagalog),
+      setup: ar_clip_(get(cols.setup), 400),
+      country: get(cols.country),
+      live: get(cols.live),
+      reel: ar_clip_(get(cols.reel), 300),
+      instagram: ar_clip_(get(cols.instagram), 100),
+    },
   };
+}
+
+function ar_clip_(s, n) {
+  return s.length > n ? s.slice(0, n) + '…' : s;
 }
 
 function ar_nameAt_(sheet, cols, row) {
