@@ -40,6 +40,15 @@
     textarea { width: 100%; font: inherit; border: 1px solid var(--line); border-radius: 8px; padding: 7px; resize: vertical; min-height: 44px; }
     #notes { white-space: pre-wrap; font-size: 12px; color: #374151; background: var(--bg); border-radius: 6px; padding: 6px 8px; margin-top: 6px; }
     #notes:empty { display: none; }
+    #roles { font-size: 12px; margin-top: 2px; }
+    #roles:empty { display: none; }
+    #aboutBox { margin-top: 8px; font-size: 12px; }
+    #aboutBox summary { cursor: pointer; color: #374151; }
+    #aboutSum { color: var(--muted); }
+    .about { margin-top: 4px; color: #374151; }
+    .about div { margin-top: 3px; white-space: pre-wrap; word-break: break-word; }
+    .about .said { background: var(--bg); border-radius: 6px; padding: 6px 8px; }
+    .about a { margin-right: 10px; }
     .progress { margin-top: 8px; padding: 6px 8px; border-radius: 8px; background: var(--bg); font-size: 11px; color: #374151; }
     .progress div + div { margin-top: 2px; }
     #others { background: #fef7e0; color: #8a5a00; }
@@ -76,9 +85,11 @@
   <div class="card">
     <div class="name" id="name">–</div>
     <div class="muted small" id="meta"></div>
+    <div id="roles"></div>
     <div id="notes"></div>
     <div id="media"></div>
     <button id="tap">▶ Play</button>
+    <details id="aboutBox"><summary>About them <span id="aboutSum"></span></summary><div class="about" id="about"></div></details>
   </div>
 
   <div class="rate">
@@ -444,6 +455,8 @@ function renderCard() {
     $('name').textContent = 'All caught up';
     $('meta').textContent = 'No unlistened auditions left in this direction.';
     $('notes').textContent = '';
+    $('roles').textContent = '';
+    renderAbout(null);
     return;
   }
   $('name').textContent = displayName(c);
@@ -451,7 +464,68 @@ function renderCard() {
   if (c.listened) bits.push(`Listened: ${c.listened}`);
   if (c.rating) bits.push(`Rated ${c.rating}`);
   $('meta').textContent = bits.join(' · ');
+  $('roles').textContent = c.roles ? `Auditioning for: ${c.roles}` : '';
   $('notes').textContent = c.notes || '';
+  renderAbout(c);
+}
+
+/* ---------- About them ---------- */
+// What they told us in the form, like the portfolio reviewer's "About them". Stays open or closed
+// as you left it. (Plain quotes for URLs: HtmlService cuts "//" inside backticks.)
+function renderAbout(c) {
+  const box = $('about');
+  box.textContent = '';
+  const a = (c && c.about) || {};
+  const add = (label, value) => {
+    if (!value) return;
+    const d = document.createElement('div');
+    const b = document.createElement('b');
+    b.textContent = label + ': ';
+    d.appendChild(b);
+    d.appendChild(document.createTextNode(value));
+    box.appendChild(d);
+  };
+  add('Experience', [a.experience, a.worked].filter(Boolean).join(' — '));
+  add('Tagalog', a.tagalog);
+  add('Setup', a.setup);
+  add('From', a.country);
+  add('Live sessions', a.live);
+  const links = [['Demo reel ↗', linkFrom(a.reel)], ['Instagram ↗', instagramUrl(a.instagram)]].filter((l) => l[1]);
+  if (links.length) {
+    const d = document.createElement('div');
+    links.forEach(([text, href]) => {
+      const el = document.createElement('a');
+      el.textContent = text;
+      el.href = href;
+      el.target = '_blank';
+      el.rel = 'noopener';
+      d.appendChild(el);
+    });
+    box.appendChild(d);
+  }
+  if (a.message) {
+    const q = document.createElement('div');
+    q.className = 'said';
+    q.textContent = '“' + a.message + '”';
+    box.appendChild(q);
+  }
+  $('aboutBox').style.display = box.childNodes.length ? '' : 'none';
+  $('aboutSum').textContent = [a.experience, a.country].filter(Boolean).join(' · ');
+}
+
+function linkFrom(text) {
+  const m = String(text || '').match(/https?:\/\/[^\s,]+/i);
+  if (m) return m[0];
+  const t = String(text || '').trim();
+  return /^[\w-]+(\.[\w-]+)+(\/\S*)?$/.test(t) ? 'https:' + '/' + '/' + t : '';
+}
+
+function instagramUrl(text) {
+  const t = String(text || '').trim();
+  if (!t) return '';
+  if (/instagram\.com/i.test(t)) return linkFrom(t);
+  const h = t.replace(/^@/, '').replace(/\s+/g, '');
+  return /^[\w.]{2,30}$/.test(h) ? 'https://www.instagram.com/' + h + '/' : '';
 }
 
 async function renderMedia(info, my) {
