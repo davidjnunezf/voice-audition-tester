@@ -105,6 +105,7 @@ function pr_openSidebar() {
 /** Opens on the selected row if it hasn't been reviewed yet, otherwise the next open one. */
 function pr_init(opts) {
   opts = opts || {};
+  pr_freshCaches_();
   const ss = SpreadsheetApp.getActiveSpreadsheet();
   let sheet = ss.getActiveSheet();
   let cols = null;
@@ -153,26 +154,32 @@ function pr_rate(sheetName, row, cmd, dir, value, addTo, opts) {
   const sheet = pr_sheet_(sheetName);
   const cols = pr_columns_(sheet);
   pr_checkRow_(sheet, row);
-  const spec = pr_spec_(cmd, value, pr_options_(sheet, cols, row));
+  const spec = pr_spec_(cmd, value, pr_optionsCached_(sheet, cols, row));
 
-  const reviewedCell = sheet.getRange(row, cols.reviewed);
-  const ratingCell = sheet.getRange(row, cols.rating);
+  // Every call to Sheets is a round trip to Google, so: one read of the row (old values for undo,
+  // name and number for the other tabs) and one write for Reviewed? + Rating.
+  const rowVals = sheet.getRange(row, 1, 1, cols.lastCol).getDisplayValues()[0];
+  const cell = function (c) { return c ? String(rowVals[c - 1]) : ''; };
+  const info = {
+    name: cell(cols.name).trim() || 'Row ' + row,
+    number: cell(cols.number).trim(),
+    reviewed: spec.reviewed,
+    rating: spec.rating,
+  };
   const label = spec.reviewed === PR_CONFIG.na.reviewed ? 'N/A' : String(spec.rating).trim();
   const undo = {
-    kind: 'rate', row: row, reviewed: reviewedCell.getValue(), rating: ratingCell.getValue(), copies: [],
-    label: label, day: pr_today_(), wasOpen: String(reviewedCell.getDisplayValue()).trim() === '',
+    kind: 'rate', row: row, reviewed: cell(cols.reviewed), rating: cell(cols.rating), copies: [],
+    label: label, day: pr_today_(), wasOpen: cell(cols.reviewed).trim() === '',
   };
 
-  reviewedCell.setValue(spec.reviewed);
-  ratingCell.setValue(spec.rating);
+  pr_writePair_(sheet, row, cols.reviewed, cols.rating, spec.reviewed, spec.rating);
   const added = pr_copyAll_(sheet, cols, row, addTo);
-  const synced = pr_syncTabs_(sheet, cols, row, added.map(function (a) { return a.tab; }));
+  const synced = pr_syncTabs_(sheet, cols, row, added.map(function (a) { return a.tab; }), info);
   undo.copies = added.concat(synced);
-  if (undo.wasOpen) pr_withLock_(function () { pr_bump_(sheet, label, 1); });
 
-  const p = pr_place_(sheet, cols, opts.sid, dir, { from: row, showing: opts.showing });
+  const p = pr_place_(sheet, cols, opts.sid, dir, { from: row, showing: opts.showing, bump: undo.wasOpen ? label : '' });
   const out = pr_land_(sheet, cols, p);
-  out.rated = { row: row, name: pr_nameAt_(sheet, cols, row), rating: String(spec.rating).trim(), reviewed: spec.reviewed, cmd: cmd, label: label };
+  out.rated = { row: row, name: info.name, rating: String(spec.rating).trim(), reviewed: spec.reviewed, cmd: cmd, label: label };
   out.added = added.map(function (a) { return { tab: a.tab, updated: !!a.prev }; });
   out.synced = synced.map(function (a) { return a.tab; });
   out.undo = undo;
@@ -209,9 +216,10 @@ function pr_undo(sheetName, undo, dir, opts) {
   const cols = pr_columns_(sheet);
   pr_checkRow_(sheet, undo.row);
   const removed = pr_removeCopies_(undo.copies || []);
+  if (removed.length) pr_dropTabIndex_(sheet);
   if (undo.kind !== 'add') {
-    sheet.getRange(undo.row, cols.reviewed).setValue(undo.reviewed === null ? '' : undo.reviewed);
-    sheet.getRange(undo.row, cols.rating).setValue(undo.rating === null ? '' : undo.rating);
+    pr_writePair_(sheet, undo.row, cols.reviewed, cols.rating,
+      undo.reviewed === null ? '' : undo.reviewed, undo.rating === null ? '' : undo.rating);
     if (undo.wasOpen && undo.label) pr_withLock_(function () { pr_bump_(sheet, undo.label, -1, undo.day); });
   }
   const out = pr_land_(sheet, cols, pr_place_(sheet, cols, opts.sid, dir, { row: undo.row }));
@@ -288,6 +296,20 @@ function pr_goto(sheetName, query, fromRow, dir, opts) {
   return out;
 }
 
+/** Opening the sidebar re-reads the tabs and the Rating dropdown (they're cached to make ratings fast). */
+function pr_freshCaches_() {
+  try {
+    const ss = SpreadsheetApp.getActiveSpreadsheet();
+    const cache = CacheService.getDocumentCache();
+    ss.getSheets().forEach(function (sh) {
+      cache.remove(pr_tabIndexKey_(sh) + '_n');
+      cache.remove('pr_opts_' + sh.getSheetId());
+    });
+  } catch (e) {
+    // caches expire on their own
+  }
+}
+
 /** Today's numbers for the progress panel (and the "progress" voice command). */
 function pr_progress(sheetName, opts) {
   const sheet = pr_sheet_(sheetName);
@@ -333,6 +355,7 @@ function pr_copyAll_(sheet, cols, row, tabs) {
   try {
     return list.map(function (t) { return pr_copyTo_(sheet, cols, row, t); });
   } finally {
+    pr_dropTabIndex_(sheet);
     lock.releaseLock();
   }
 }
@@ -381,12 +404,39 @@ function pr_copyTo_(sheet, cols, row, tabName) {
  * Writes the row's Reviewed? and Rating into every other tab where this applicant already is
  * (skipping tabs in skip). Returns [{ tab, row, number, name, prev }] for undo.
  */
-function pr_syncTabs_(sheet, cols, row, skip) {
-  const number = cols.number ? String(sheet.getRange(row, cols.number).getDisplayValue()).trim() : '';
-  const name = pr_nameAt_(sheet, cols, row);
-  const want = pr_norm_(name);
-  const reviewed = sheet.getRange(row, cols.reviewed).getValue();
-  const rating = sheet.getRange(row, cols.rating).getValue();
+function pr_syncTabs_(sheet, cols, row, skip, info) {
+  const want = pr_norm_(info.name);
+  if (!want) return [];
+  const idx = pr_tabIndex_(sheet);
+  const ss = sheet.getParent();
+  const out = [];
+  let stale = false;
+  (idx.at[want] || []).forEach(function (h) {
+    if (stale) return;
+    const t = idx.tabs[h[0]];
+    if ((skip || []).indexOf(t.tab) !== -1) return;
+    if (info.number && t.number && h[2] !== info.number) return;
+    const sh = ss.getSheetByName(t.tab);
+    if (!sh) { stale = true; return; }
+    const lo = Math.min(t.name, t.reviewed, t.rating, t.number || t.name);
+    const hi = Math.max(t.name, t.reviewed, t.rating, t.number || t.name);
+    const v = sh.getRange(h[1], lo, 1, hi - lo + 1).getDisplayValues()[0];
+    // The tab may have been sorted or edited since the index was made: check it's still them.
+    if (pr_norm_(v[t.name - lo]) !== want || (t.number && String(v[t.number - lo]).trim() !== h[2])) { stale = true; return; }
+    const prev = { reviewed: v[t.reviewed - lo], rating: v[t.rating - lo] };
+    if (prev.reviewed === String(info.reviewed) && prev.rating === String(info.rating)) return;
+    pr_writePair_(sh, h[1], t.reviewed, t.rating, info.reviewed, info.rating);
+    out.push({ tab: t.tab, row: h[1], number: info.number, name: info.name, prev: prev });
+  });
+  if (!stale) return out;
+  // Out of date: do it the slow, sure way this once; the index is rebuilt next time.
+  pr_dropTabIndex_(sheet);
+  return out.concat(pr_syncTabsScan_(sheet, row, skip, info));
+}
+
+/** The slow way: read every other tab and update every row that's this applicant. */
+function pr_syncTabsScan_(sheet, row, skip, info) {
+  const want = pr_norm_(info.name);
   const out = [];
   if (!want) return out;
   sheet.getParent().getSheets().forEach(function (sh) {
@@ -398,15 +448,97 @@ function pr_syncTabs_(sheet, cols, row, skip) {
     if (!t.name || !t.reviewed || !t.rating) return;
     for (let i = 1; i < data.length; i++) {
       if (pr_norm_(data[i][t.name - 1]) !== want) continue;
-      if (number && t.number && String(data[i][t.number - 1]).trim() !== number) continue;
+      if (info.number && t.number && String(data[i][t.number - 1]).trim() !== info.number) continue;
       const prev = { reviewed: data[i][t.reviewed - 1], rating: data[i][t.rating - 1] };
-      if (prev.reviewed === String(reviewed) && prev.rating === String(rating)) continue;
-      sh.getRange(i + 1, t.reviewed).setValue(reviewed);
-      sh.getRange(i + 1, t.rating).setValue(rating);
-      out.push({ tab: tab, row: i + 1, number: number, name: name, prev: prev });
+      if (prev.reviewed === String(info.reviewed) && prev.rating === String(info.rating)) continue;
+      pr_writePair_(sh, i + 1, t.reviewed, t.rating, info.reviewed, info.rating);
+      out.push({ tab: tab, row: i + 1, number: info.number, name: info.name, prev: prev });
     }
   });
   return out;
+}
+
+/**
+ * Where each applicant appears in the other tabs, so a rating can be copied there without reading
+ * every tab each time: { tabs: [{ tab, name, number, reviewed, rating }], at: { name: [[tab, row, #]] } }.
+ * Kept for 5 minutes; "add to", undo and opening the sidebar clear it.
+ */
+function pr_tabIndex_(sheet) {
+  const key = pr_tabIndexKey_(sheet);
+  const cache = CacheService.getDocumentCache();
+  try {
+    const n = Number(cache.get(key + '_n') || 0);
+    let s = '';
+    for (let i = 0; i < n; i++) {
+      const part = cache.get(key + '_' + i);
+      if (part === null) { s = ''; break; }
+      s += part;
+    }
+    if (s) return JSON.parse(s);
+  } catch (e) {
+    // rebuild below
+  }
+  const idx = { tabs: [], at: {} };
+  sheet.getParent().getSheets().forEach(function (sh) {
+    if (sh.getSheetId() === sheet.getSheetId()) return;
+    const lastRow = sh.getLastRow();
+    const lastCol = sh.getLastColumn();
+    if (lastRow < 2 || lastCol < 1) return;
+    const t = pr_findCols_(sh.getRange(1, 1, 1, lastCol).getDisplayValues()[0]);
+    if (!t.name || !t.reviewed || !t.rating) return;
+    const ti = idx.tabs.push({ tab: sh.getName(), name: t.name, number: t.number, reviewed: t.reviewed, rating: t.rating }) - 1;
+    const lo = t.number ? Math.min(t.name, t.number) : t.name;
+    const hi = t.number ? Math.max(t.name, t.number) : t.name;
+    sh.getRange(2, lo, lastRow - 1, hi - lo + 1).getDisplayValues().forEach(function (v, i) {
+      const n = pr_norm_(v[t.name - lo]);
+      if (n) (idx.at[n] = idx.at[n] || []).push([ti, i + 2, t.number ? String(v[t.number - lo]).trim() : '']);
+    });
+  });
+  try {
+    const s = JSON.stringify(idx);
+    const parts = [];
+    for (let i = 0; i < s.length; i += 30000) parts.push(s.slice(i, i + 30000));
+    if (parts.length <= 20) {
+      parts.forEach(function (p, i) { cache.put(key + '_' + i, p, 300); });
+      cache.put(key + '_n', String(parts.length), 300);
+    }
+  } catch (e) {
+    // too big to keep: it's just rebuilt next time
+  }
+  return idx;
+}
+
+function pr_tabIndexKey_(sheet) {
+  return 'pr_tabidx_' + sheet.getSheetId();
+}
+
+function pr_dropTabIndex_(sheet) {
+  try { CacheService.getDocumentCache().remove(pr_tabIndexKey_(sheet) + '_n'); } catch (e) { /* expires anyway */ }
+}
+
+/** Writes Reviewed? and Rating in one go when they're side by side. */
+function pr_writePair_(sh, row, colA, colB, a, b) {
+  if (colB === colA + 1) sh.getRange(row, colA, 1, 2).setValues([[a, b]]);
+  else if (colA === colB + 1) sh.getRange(row, colB, 1, 2).setValues([[b, a]]);
+  else {
+    sh.getRange(row, colA).setValue(a);
+    sh.getRange(row, colB).setValue(b);
+  }
+}
+
+/** The Rating dropdown's options, remembered for 10 minutes (opening the sidebar re-reads them). */
+function pr_optionsCached_(sheet, cols, row) {
+  const key = 'pr_opts_' + sheet.getSheetId();
+  const cache = CacheService.getDocumentCache();
+  try {
+    const hit = cache.get(key);
+    if (hit) return JSON.parse(hit);
+  } catch (e) {
+    // read it below
+  }
+  const list = pr_options_(sheet, cols, row);
+  try { if (list.length) cache.put(key, JSON.stringify(list), 600); } catch (e) { /* fine */ }
+  return list;
 }
 
 /** Last row with an applicant name (the sheet may have empty formatted rows below). */
@@ -510,6 +642,7 @@ function pr_others_(claims, sid) {
  */
 function pr_place_(sheet, cols, sid, dir, how) {
   return pr_withLock_(function () {
+    if (how.bump) pr_bump_(sheet, how.bump, 1);
     const claims = pr_claims_(sheet);
     const blocked = {};
     Object.keys(claims).forEach(function (r) { if (claims[r].s !== sid) blocked[r] = true; });
@@ -733,6 +866,7 @@ function pr_buildShortlist() {
   // Text columns as plain text (notes like "- nice colours" would otherwise turn into formulas).
   [1, 2, 3, 6, 7].forEach(function (c) { sh.getRange(1, c, out.length, 1).setNumberFormat('@'); });
   sh.getRange(1, 1, out.length, W).setValues(out);
+  pr_dropTabIndex_(main);
   sh.getRange(1, 1).setFontWeight('bold').setFontSize(14);
   marks.title.forEach(function (r) { sh.getRange(r, 1, 1, W).setFontWeight('bold').setBackground('#e8f0fe'); });
   marks.head.forEach(function (r) { sh.getRange(r, 1, 1, W).setFontWeight('bold').setBackground('#f1f3f4'); });
