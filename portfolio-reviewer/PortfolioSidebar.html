@@ -72,6 +72,7 @@
   <div class="row between">
     <h1 id="title">Loading…</h1>
     <span class="pill" id="remaining">–</span>
+    <span class="pill" id="saving" hidden></span>
   </div>
   <div class="row" style="margin-top:4px"><span class="pill" id="others" hidden></span></div>
   <div class="progress" id="progress">
@@ -277,15 +278,19 @@ function rateNow(cmd, value) {
   pushHistory(cur.row);
   if (showing) show(showing, `${label} → ${cur.name} (saving…)`);
   else status(`Saving ${label} → ${cur.name}…`);
+  savingChange(1);
   enqueue(async () => {
     let res;
     try {
-      res = await run('pr_rate', state.sheet, cur.row, cmd, state.dir, value === undefined ? null : value, pending, opts({ showing: showing ? showing.row : 0 }));
+      res = await runRetry(() => status(`Google didn’t answer, sending ${label} for ${cur.name} again…`),
+        'pr_rate', state.sheet, cur.row, cmd, state.dir, value === undefined ? null : value, pending, opts({ showing: showing ? showing.row : 0 }));
     } catch (err) {
       const m = (err && err.message) || String(err);
       status(`Couldn’t save ${label} for ${cur.name}: ${m} Say “back” to try again.`, true,
         { say: m.length <= 90 ? 'Couldn’t save that rating. ' + m : 'Couldn’t save that rating. Say back to try again.' });
       return;
+    } finally {
+      savingChange(-1);
     }
     pushUndo(res.undo);
     state.times.push(Date.now());
@@ -300,6 +305,30 @@ function rateNow(cmd, value) {
       absorb(res);
     }
   });
+}
+
+// Google sometimes turns a call away for no reason (it fails at once and nothing shows in the
+// script's log). Saving a rating twice is harmless, so try twice more before giving up; our own
+// messages (no such option, wrong account…) aren't retried.
+const NO_RETRY = /Rating dropdown has no|Say a number|Unknown rating|out of range|not found\. Reopen|find the .* column|There is no "|already on "|which account to use/i;
+async function runRetry(onRetry, fn, ...args) {
+  for (let attempt = 0; ; attempt++) {
+    try {
+      return await run(fn, ...args);
+    } catch (err) {
+      const m = (err && err.message) || String(err);
+      if (attempt >= 2 || NO_RETRY.test(m)) throw err;
+      if (onRetry) onRetry(attempt + 1);
+      await new Promise((r) => setTimeout(r, attempt ? 4000 : 1500));
+    }
+  }
+}
+
+// "⏳ saving 2": ratings still on their way to the sheet.
+function savingChange(d) {
+  state.saving = Math.max(0, (state.saving || 0) + d);
+  $('saving').hidden = !state.saving;
+  $('saving').textContent = `⏳ saving ${state.saving}`;
 }
 
 function skipNow() {
